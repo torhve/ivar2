@@ -146,4 +146,33 @@ describe('core/control.lua fifo', function()
 		assert.are.same({ 'ok' }, seen)
 		assert.are.equal(0, #logs)
 	end)
+
+	it('reuses an existing FIFO when a reload re-creates the control object', function()
+		-- luaposix >= 34 returns stat.mode as a permission string, so the old
+		-- P.S_ISFIFO(st.mode) check raised "integer expected, got string" the
+		-- first time control.lua ran against a path that already held a FIFO,
+		-- and the whole reload died in the main loop.
+		local logs = {}
+		local ivar2 = { config = { configFile = fifoName .. '.lua' } }
+		ivar2.Log = function(self, level, message, ...)
+			table.insert(logs, level .. ': ' .. string.format(message, ...))
+		end
+
+		local cq = cqueues.new()
+		cq:wrap(function()
+			local first = assert(loadfile(controlSource))(ivar2)
+			send('> table.insert(_G.__control_spec_seen, "first")\n')
+			cqueues.sleep(0.2)
+			first.close()
+
+			local second = assert(loadfile(controlSource))(ivar2)
+			send('> table.insert(_G.__control_spec_seen, "second")\n')
+			cqueues.sleep(0.2)
+			second.close()
+		end)
+		helper.run_loop(cq, TEST_TIMEOUT)
+
+		assert.are.same({ 'first', 'second' }, seen)
+		assert.are.equal(0, #logs)
+	end)
 end)

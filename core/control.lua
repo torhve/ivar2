@@ -89,9 +89,19 @@ local commands = {
 -- Reuse an existing FIFO at this path: a reload re-creates this control object,
 -- and unlinking/re-creating the path would orphan the previous reader (it keeps
 -- polling an unlinked inode) while new writers talk to a different one.
+-- luaposix >= 34 returns stat.mode as a formatted permission string ("rwxr-xr-x")
+-- and the file kind as stat.type; S_ISFIFO only accepts the raw numeric st_mode
+-- that older luaposix versions returned, so it errors on the string form.
+local function isFifo(st)
+	if(type(st.mode) == 'number') then
+		return P.S_ISFIFO(st.mode)
+	end
+	return st.type == 'fifo'
+end
+
 local function createFifo()
 	local st = P.stat(fileName)
-	if(st and P.S_ISFIFO(st.mode)) then
+	if(st and isFifo(st)) then
 		P.chmod(fileName, "0666")
 		return
 	end
