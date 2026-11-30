@@ -716,8 +716,12 @@ function ivar2:Reload()
 		message.channels = self.channels
 		message.event = self.event
 		-- Reload IRC events
-		package.loaded.ircevents = nil
+		package.loaded['core/ircevents'] = nil
 		message.events = require'core/ircevents'
+		-- The event poll loop registered in :Connect() keeps dispatching from
+		-- the original ivar2, so it must see the same fresh table - otherwise
+		-- the reloaded modules would never actually fire.
+		self.events = message.events
 		-- Reload utils
 		package.loaded.util = nil
 		package.loaded.simplehttp = nil

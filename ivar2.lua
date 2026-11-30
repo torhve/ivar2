@@ -38,7 +38,20 @@ local queue = cqueues.new()
 -- for an async operation and resume later. Storing the call context on the
 -- coroutine (not in the shared handler's environment) means concurrent
 -- invocations of the same handler never overwrite each other's say closures.
-local call_contexts = setmetatable({}, { __mode = 'k' })
+--
+-- The table lives in a process-wide registry instead of being a plain
+-- chunk-local, because ivar2:Reload() re-executes this whole file in the same
+-- process: a fresh chunk-local would give the new core its own table while the
+-- socket loop keeps pushing contexts with the old core's table, so every
+-- handler loaded by the reloaded core would fail to find its own context and
+-- say()/reply() would break until the next restart. (Same reason
+-- core/control.lua keeps its FIFO readers in _G.) Keys are coroutines and the
+-- table is weak, so entries still die with their coroutine.
+local call_contexts = rawget(_G, '__ivar2_call_contexts')
+if(not call_contexts) then
+	call_contexts = setmetatable({}, { __mode = 'k' })
+	rawset(_G, '__ivar2_call_contexts', call_contexts)
+end
 
 math.randomseed(os.time())
 
@@ -823,8 +836,12 @@ function ivar2:Reload()
 		message.channels = self.channels
 		message.event = self.event
 		-- Reload IRC events
-		package.loaded.ircevents = nil
+		package.loaded['core/ircevents'] = nil
 		message.events = require'core/ircevents'
+		-- The socket read loop and the signal handler keep running on the
+		-- original ivar2, so it must see the same fresh table - otherwise
+		-- the reloaded modules would never actually fire.
+		self.events = message.events
 		-- Reload utils
 		package.loaded.util = nil
 		package.loaded.simplehttp = nil
