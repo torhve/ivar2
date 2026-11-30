@@ -464,6 +464,14 @@ function ivar2:EnableModule(moduleName, moduleTable)
 	end
 
 	for command, handlers in next, moduleTable do
+		-- A module returning e.g. `PRIVMSG = function(...) end` instead of a
+		-- pattern table would poison self.events and blow up dispatch with a
+		-- "table expected, got function" error from the main loop. Reject it
+		-- here so the offender is named in the log instead.
+		if(type(handlers) ~= 'table') then
+			self:Log('error', 'Module %s: event %s must be a table of pattern -> handler, got %s. Skipping it.', moduleName, tostring(command), type(handlers))
+			handlers = {} -- register a no-op set instead of a broken one
+		end
 		if(not self.events[command]) then self.events[command] = {} end
 		self.events[command][moduleName] = handlers
 		-- Inject a stable say/reply environment into the handlers. These

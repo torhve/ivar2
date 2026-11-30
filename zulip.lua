@@ -375,6 +375,10 @@ function ivar2:EnableModule(moduleName, moduleTable)
 	end
 
 	for command, handlers in next, moduleTable do
+		if(type(handlers) ~= 'table') then
+			self:Log('error', 'Module %s: event %s must be a table of pattern -> handler, got %s. Skipping it.', moduleName, tostring(command), type(handlers))
+			handlers = {} -- register a no-op set instead of a broken one
+		end
 		if(not self.events[command]) then self.events[command] = {} end
 		self.events[command][moduleName] = handlers
 	end
