@@ -140,4 +140,6 @@ ivar2.webserver.regUrl('/webhooks/([^/]+)/(.+)$', function(self, req, res)
     req:write_body_from_string('ok', 30)
 end)
 
-return { handlers = handlers, parse_form_encoded = parse_form_encoded }
+-- Test-only exports. Kept behind __index so EnableModule's event loop
+-- (next()) doesn't see them as bogus events.
+return setmetatable({}, { __index = { handlers = handlers, parse_form_encoded = parse_form_encoded } })
