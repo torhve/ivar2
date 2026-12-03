@@ -1,21 +1,17 @@
 -- https://github.com/jnwhiteh/luasandbox
 -- License: MIT
 
--- This script accepts a single argument, being the filename of a script
--- to be run.  It expects to be executed under the ulimit command of the
--- bash shell.  It provides a very simple sandbox that doesn't have any
--- persistent state.  This is intentional.
+-- Arguments: <script-file> [run-token]. The token marks the end-of-run
+-- markers so script output that prints a literal ":END" is not mistaken for
+-- one. Run under sandbox.sh, which applies ulimits and bwrap namespaces.
+-- The sandbox has no persistent state. This is intentional.
 
-local optrequire = function(...)
-	local success, lib = pcall(require, ...)
-	if(success) then return lib end
-end
-
--- Grab the filename from the genv, so we have it available
 local filename = arg[1]
-local session = arg[2]
-local luarocks = optrequire("luarocks.require")
-local pluto = optrequire("pluto")
+local framed = arg[3] == 'framed'   -- RPC protocol, see modules/codemode/frame.lua
+local notools = arg[4] == 'notools'
+local tok = arg[2] or ''
+local token = tok
+if token ~= '' then token = ' ' .. token end
 
 -- Save what we need to have access to in order to run
 local genv = getfenv(0)
@@ -44,6 +40,9 @@ local select = genv.select
 local rawset = genv.rawset
 local xpcall = genv.xpcall
 local traceback = genv.debug.traceback
+local unpack = genv.unpack
+local stderr = genv.io.stderr
+local ok_cjson, cjson = pcall(require, "cjson")
 
 -- Make a copy of the true global environment
 local penv = {}
@@ -208,67 +207,119 @@ local function release(tbl, s)
 	end
 end
 
-local no_persist = {}
-local c = 1
-local function flat_nopersist(tbl)
-	for k,v in pairs(tbl) do
-		if type(v) == "string" or type(v) == "number" then
-			--do nothing
-		elseif type(v) == "table" and not no_persist[v] then
-			no_persist[v] = 0
-			flat_nopersist(v)
-		else
-			no_persist[v] = c
-			c = c + 1
-		end
+
+
+-- Framed mode: sandbox.lua owns stdout. Script print() goes to a bounded
+-- buffer; only frame lines below ever reach the host stdout. tool() blocks
+-- reading the host reply from stdin. See modules/codemode/ for the host side.
+local MAX_OUT = 16384
+local outbuf, outlen, outtrunc = {}, 0, false
+
+local function out_push(line)
+	if outlen >= MAX_OUT then
+		outtrunc = true
+		return
 	end
+	local room = MAX_OUT - outlen
+	if #line > room then
+		line = line:sub(1, room)
+		outtrunc = true
+	end
+	outbuf[#outbuf + 1] = line
+	outlen = outlen + #line
 end
 
-flat_nopersist(penv)
-flat_nopersist(genv)
+local function frame_write(s)
+	stdout:write(s, "\n")
+	stdout:flush()
+end
+
+if framed and not ok_cjson then
+	stderr:write("framed mode requires cjson\n")
+	os_exit(1)
+end
+
+local stdin_file
+local call_id = 0
+
+local function tool(name, args)
+	if type(name) ~= "string" then return {error = "tool name must be a string"} end
+	call_id = call_id + 1
+	local okj, req = pcall(cjson.encode, {name = name, args = args or {}})
+	if not okj then return {error = "args are not encodable"} end
+	frame_write(("#C %d %s %s"):format(call_id, tok, req))
+	local line = stdin_file and stdin_file:read("l")
+	if not line then return {error = "host closed"} end
+	-- #R <id> <tok> <raw>
+	local id, t2, raw = line:match("^#R (%d+) (%S+) (.+)$")
+	if not id or t2 ~= tok then return {error = "bad host reply"} end
+	local okd, resp = pcall(cjson.decode, raw)
+	if not okd or type(resp) ~= "table" then return {error = "bad host reply"} end
+	if resp.error then return {error = resp.error} end
+	return resp.result
+end
+
+local function capture_print(...)
+	local n = select("#", ...)
+	local parts = {}
+	for i = 1, n do parts[i] = tostring(select(i, ...)) end
+	out_push(table.concat(parts, "\t") .. "\n")
+end
+
+local function framed_fail(msg)
+	frame_write(("#E %s %s"):format(tok, cjson.encode({ok = false, error = tostring(msg)})))
+	os_exit(0)
+end
 
 local function main()
-	-- Begin compiling and running the script.
-	-- Output a marker "RUN:" to show that we've actually began running the script
-	stdout:write("RUN:"); stdout:flush();
+	if not framed then
+		-- Legacy marker: shows the host that the script file opened OK.
+		stdout:write("RUN:"); stdout:flush();
+	end
 
 	local file = open(filename, "r")
 	if type(file) ~= "userdata" then
+		if framed then framed_fail("file error") end
 		print("ERR:Unexpected error running sandboxed code: file error")
 		os_exit(1)
 	end
 
 	local script,err = file:read("*all")
 	if type(err) ~= "nil" then
+		if framed then framed_fail("read error") end
 		print("ERR:Unexpected error running sandbox code: read error")
 		os_exit(1)
 	end
 
+	-- A model that returns a table instead of printing it must not be handed
+	-- back its own address: "table: 0x…" teaches it nothing and buys a wasted
+	-- round. Framed mode renders table return values as JSON, the same shape
+	-- the lookup returned them in.
+	local function render_value(v)
+		if type(v) == 'table' then
+			local ok, encoded = pcall(cjson.encode, v)
+			if ok then return encoded end
+			return '<table>'
+		end
+		return tostring(v)
+	end
+
+	if framed then frame_write("#S " .. tok) end
 	local func, err = loadstring(script, "=lua")
 	if type(func) ~= "function" then
+		if framed then framed_fail(err) end
 		-- We officially have nothing to run, bail out with the first error
 		print("ERR:" .. tostring(err))
 		os_exit(1)
 	else
-		if(pluto) then
-			-- Create a capture table to get any new globals set by the script
-			local new_globals = {}
-			function genv_mt.__newindex(t,k,v)
-				rawset(new_globals, k, v)
-				rawset(t, k, v)
-			end
-
-			-- Load any persistent state that has been saved
-			local file = open("/tmp/webluasession-"..session, "r")
-			if file then
-				local env = select(2, pcall(pluto.unpersist, no_persist, file:read("*all")))
-				if type(env) == "table" then
-					for k,v in pairs(env) do
-						genv[k] = v
-					end
-				end
-				file:close()
-			end
+		if framed then
+			-- Framed mode (codemode) runs untrusted model output: drop the
+			-- 5.1 env introspection pair so the registry-reach escape class
+			-- is closed. Legacy !lua keeps them for compatibility.
+			genv.getfenv, genv.setfenv = nil, nil
+			genv.print = capture_print
+			if not notools then genv.tool = tool end
+			stdin_file = open("/dev/stdin", "r")
 		end
 
 		-- Run this script, and hope it prints something
@@ -282,31 +333,30 @@ local function main()
 
 		local results = capture(xpcall(func, handler))
 		if results[1] then
-			-- pcall ran successfully, output any results
-
-			if(pluto) then
-				-- For everything in new_globals, update those values
-				for k,v in pairs(new_globals) do
-					rawset(new_globals, k, genv[k])
-				end
-
-				-- Save the state out to a session file
-				local file = open("/tmp/webluasession-"..session, "w+")
-				if file then
-					local buf = select(2, pcall(pluto.persist, no_persist, new_globals))
-					if type(buf) == "string" and #buf < (500 * 1024) then
-						file:write(buf)
-					end
-					file:close()
-				end
+			-- pcall ran successfully; the returned values print like print()
+			if framed then
+				local vals = {select(2, release(results))}
+				for i = 1, #vals do vals[i] = render_value(vals[i]) end
+				if #vals > 0 then capture_print(unpack(vals)) end
+				frame_write("#O " .. tok)
+				for i = 1, #outbuf do stdout:write(outbuf[i]) end
+				frame_write(("#E %s %s"):format(tok,
+					cjson.encode({ok = true, truncated = outtrunc})))
+			else
+				stdout:flush()
+				print(select(2, release(results)))
+				stdout:write("\n:END" .. token)
 			end
-
-			stdout:flush()
-			print(select(2, release(results)))
-			stdout:write(":END")
 		else
-			print(tostring(results[2]))
-			stdout:write(":ERR")
+			if framed then
+				frame_write("#O " .. tok)
+				for i = 1, #outbuf do stdout:write(outbuf[i]) end
+				frame_write(("#E %s %s"):format(tok,
+					cjson.encode({ok = false, error = tostring(results[2])})))
+			else
+				print(tostring(results[2]))
+				stdout:write(":ERR" .. token)
+			end
 		end
 	end
 end

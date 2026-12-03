@@ -158,16 +158,20 @@ function M.capture_env(mock)
     env.reply = function(str, ...)
         table.insert(captures.reply, select('#', ...) > 0 and string.format(str, ...) or str)
     end
-    -- Wrap existing mock.Say/Reply to also capture output (for modules using ivar2\Say/Reply directly)
-    local orig_say = mock.Say
-    local orig_reply = mock.Reply
-    mock.Say = function(self, destination, str)
+    -- Wrap existing mock.Say/Reply to also capture output (for modules using ivar2\Say/Reply directly).
+    -- Capture the pristine impls once: repeated capture_env calls must not stack
+    -- wrappers, and format args must reach the impl untouched.
+    mock._baseSay = mock._baseSay or mock.Say
+    mock._baseReply = mock._baseReply or mock.Reply
+    local orig_say = mock._baseSay
+    local orig_reply = mock._baseReply
+    mock.Say = function(self, destination, str, ...)
         table.insert(captures.say, str or '')
-        orig_say(self, destination, str)
+        orig_say(self, destination, str, ...)
     end
-    mock.Reply = function(self, destination, source, str)
+    mock.Reply = function(self, destination, source, str, ...)
         table.insert(captures.reply, str or '')
-        orig_reply(self, destination, source, str)
+        orig_reply(self, destination, source, str, ...)
     end
     captures.env = env
     return captures
